@@ -1,0 +1,3 @@
+# Fetched StashFlow web build artifacts (populated via scripts/fetch-stashflow-web.sh)
+/build/*
+!/build/.gitkeep

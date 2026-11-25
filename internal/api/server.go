@@ -260,6 +260,9 @@ func Initialize() (*Server, error) {
 	// handle favicon override
 	r.HandleFunc("/favicon.ico", handleFavicon(staticUI))
 
+	// Serve optional StashFlow frontend under /stashflow without affecting official routes
+	mountStashFlowRoutes(r)
+
 	// Serve the web app
 	r.HandleFunc("/*", func(w http.ResponseWriter, r *http.Request) {
 		ext := path.Ext(r.URL.Path)

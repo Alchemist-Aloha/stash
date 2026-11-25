@@ -383,6 +383,10 @@ endif
 .PHONY: ui
 ui: ui-only generate-login-locale
 
+.PHONY: fetch-stashflow
+fetch-stashflow:
+	bash scripts/fetch-stashflow-web.sh $(STASHFLOW_VERSION)
+
 .PHONY: ui-only
 ui-only: ui-env
 	cd ui/v2.5 && pnpm run build
