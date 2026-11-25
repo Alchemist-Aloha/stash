@@ -9,21 +9,34 @@ on:
   pull_request:
     branches:
       - stashflow
+  schedule:
+    # Build the StashFlow nightly image every night at 04:00 UTC.
+    # Note: GitHub Actions only triggers `schedule` from the repository's default branch.
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
+      channel:
+        description: 'Which StashFlow image channel(s) to build'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - stable
+          - nightly
       stashflow_version:
-        description: 'StashFlow release tag to bundle (e.g. v1.43.0 or latest)'
+        description: 'StashFlow release tag for the stable channel (e.g. v1.43.0 or latest)'
         required: false
         default: 'latest'
         type: string
       push:
-        description: 'Push built Docker image to GHCR'
+        description: 'Push built Docker image(s) to GHCR'
         required: false
         default: true
         type: boolean
 
 concurrency:
-  group: stashflow-docker-${{ github.ref }}
+  group: stashflow-docker-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -35,11 +48,30 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  prepare:
+  prepare-base:
     runs-on: ubuntu-24.04
     outputs:
-      stashflow_version: ${{ steps.fetch-stashflow.outputs.stashflow_version }}
+      channels: ${{ steps.channels.outputs.channels }}
     steps:
+      - name: Determine channels to build
+        id: channels
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo 'channels=["nightly"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'channels=["stable"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.channel }}" in
+              stable)  echo 'channels=["stable"]' >> "$GITHUB_OUTPUT" ;;
+              nightly) echo 'channels=["nightly"]' >> "$GITHUB_OUTPUT" ;;
+              *)       echo 'channels=["stable","nightly"]' >> "$GITHUB_OUTPUT" ;;
+            esac
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo 'channels=["stable"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'channels=["stable","nightly"]' >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -89,34 +121,88 @@ jobs:
       - name: Generate login locales
         run: make generate-login-locale
 
-      - name: Fetch StashFlow Web UI
-        id: fetch-stashflow
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/fetch-stashflow-web.sh "${{ inputs.stashflow_version || 'latest' }}"
-
-      - name: Run API and UI tests
-        run: go test -tags "sqlite_stat4 sqlite_math_functions" ./ui/... ./internal/api/...
-
-      - name: Upload generated artifacts
+      - name: Upload base generated artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: generated
+          name: base-generated
           retention-days: 1
           path: |
             internal/api/generated_exec.go
             internal/api/generated_models.go
             ui/v2.5/build/
             ui/login/locales/
-            ui/stashflow/build/
 
-  build:
-    needs: prepare
+  prepare-stashflow:
+    needs: prepare-base
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
+        channel: ${{ fromJson(needs.prepare-base.outputs.channels) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Download base generated artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: base-generated
+
+      - name: Fetch StashFlow Web UI (${{ matrix.channel }})
+        id: fetch-stashflow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ matrix.channel }}" = "nightly" ]; then
+            TARGET_VERSION="nightly"
+          else
+            TARGET_VERSION="${{ inputs.stashflow_version || 'latest' }}"
+          fi
+          bash scripts/fetch-stashflow-web.sh "$TARGET_VERSION"
+
+      - name: Write StashFlow metadata
+        run: |
+          mkdir -p stashflow-meta
+          cat <<EOF > stashflow-meta/meta.env
+          STASHFLOW_CHANNEL=${{ matrix.channel }}
+          STASHFLOW_VERSION=${{ steps.fetch-stashflow.outputs.stashflow_version }}
+          STASHFLOW_RELEASE_NAME=${{ steps.fetch-stashflow.outputs.stashflow_release_name }}
+          STASHFLOW_UPDATED_AT=${{ steps.fetch-stashflow.outputs.stashflow_updated_at }}
+          EOF
+          cat stashflow-meta/meta.env
+
+      - name: Run API and UI tests
+        run: go test -tags "sqlite_stat4 sqlite_math_functions" ./ui/... ./internal/api/...
+
+      - name: Upload StashFlow UI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stashflow-ui-${{ matrix.channel }}
+          retention-days: 1
+          path: ui/stashflow/build/
+
+      - name: Upload StashFlow metadata artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stashflow-meta-${{ matrix.channel }}
+          retention-days: 1
+          path: stashflow-meta/meta.env
+
+  build:
+    needs: [prepare-base, prepare-stashflow]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJson(needs.prepare-base.outputs.channels) }}
+        target:
           - platform: linux
             make-target: build-cc-linux
             artifact-path: dist/stash-linux
@@ -129,16 +215,22 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Download generated artifacts
+      - name: Download base generated artifacts
         uses: actions/download-artifact@v8
         with:
-          name: generated
+          name: base-generated
+
+      - name: Download StashFlow UI artifact (${{ matrix.channel }})
+        uses: actions/download-artifact@v8
+        with:
+          name: stashflow-ui-${{ matrix.channel }}
+          path: ui/stashflow/build
 
       - name: Cache Go build
         uses: actions/cache@v5
         with:
           path: .go-cache
-          key: ${{ runner.os }}-stashflow-go-cache-${{ matrix.platform }}-${{ hashFiles('go.mod', '**/go.sum') }}
+          key: ${{ runner.os }}-stashflow-go-cache-${{ matrix.channel }}-${{ matrix.target.platform }}-${{ hashFiles('go.mod', '**/go.sum') }}
 
       - name: Pull compiler image
         run: docker pull "$COMPILER_IMAGE"
@@ -153,8 +245,8 @@ jobs:
             --env UPDATE_REPO="${{ github.repository }}" \
             -w /stash "$COMPILER_IMAGE" tail -f /dev/null
 
-      - name: Build (${{ matrix.platform }})
-        run: docker exec -t build /bin/bash -c "make ${{ matrix.make-target }}"
+      - name: Build (${{ matrix.channel }} / ${{ matrix.target.platform }})
+        run: docker exec -t build /bin/bash -c "make ${{ matrix.target.make-target }}"
 
       - name: Cleanup build container
         if: always()
@@ -163,29 +255,47 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: build-${{ matrix.platform }}
+          name: build-${{ matrix.channel }}-${{ matrix.target.platform }}
           retention-days: 1
-          path: ${{ matrix.artifact-path }}
+          path: ${{ matrix.target.artifact-path }}
 
   docker:
-    needs: [prepare, build]
+    needs: [prepare-base, prepare-stashflow, build]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJson(needs.prepare-base.outputs.channels) }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Download binary artifacts
+      - name: Download binary artifacts (${{ matrix.channel }})
         uses: actions/download-artifact@v8
         with:
-          pattern: build-*
+          pattern: build-${{ matrix.channel }}-*
           path: artifacts
+
+      - name: Download StashFlow metadata (${{ matrix.channel }})
+        uses: actions/download-artifact@v8
+        with:
+          name: stashflow-meta-${{ matrix.channel }}
+          path: stashflow-meta
+
+      - name: Load StashFlow metadata
+        id: stashflow-meta
+        run: |
+          while IFS='=' read -r k v; do
+            [ -n "$k" ] && echo "${k}=${v}" >> "$GITHUB_OUTPUT"
+          done < stashflow-meta/meta.env
+          echo "BUILD_DATE=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Collect binaries
         run: |
           mkdir -p dist
-          cp artifacts/build-*/* dist/
+          cp artifacts/build-${{ matrix.channel }}-*/* dist/
           chmod +x dist/*
           ls -lh dist/
 
@@ -214,22 +324,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
+      - name: Extract Docker metadata (${{ matrix.channel }})
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}
           tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=raw,value=stashflow-${{ needs.prepare.outputs.stashflow_version }},enable=${{ github.event_name != 'pull_request' }}
-            type=sha,prefix=sha-
+            type=ref,event=branch,enable=${{ matrix.channel == 'stable' }}
+            type=ref,event=tag,enable=${{ matrix.channel == 'stable' }}
+            type=raw,value=stashflow-${{ steps.stashflow-meta.outputs.STASHFLOW_VERSION }},enable=${{ matrix.channel == 'stable' && github.event_name != 'pull_request' }}
+            type=sha,prefix=sha-,enable=${{ matrix.channel == 'stable' }}
+            type=raw,value=stashflow-nightly,enable=${{ matrix.channel == 'nightly' && github.event_name != 'pull_request' }}
+            type=raw,value=stashflow-nightly-${{ steps.stashflow-meta.outputs.BUILD_DATE }},enable=${{ matrix.channel == 'nightly' && github.event_name != 'pull_request' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Stash with embedded StashFlow Web UI
-            io.stashflow.version=${{ needs.prepare.outputs.stashflow_version }}
+            org.opencontainers.image.description=Stash with embedded StashFlow Web UI (${{ matrix.channel }})
+            io.stashflow.channel=${{ matrix.channel }}
+            io.stashflow.version=${{ steps.stashflow-meta.outputs.STASHFLOW_VERSION }}
+            io.stashflow.release=${{ steps.stashflow-meta.outputs.STASHFLOW_RELEASE_NAME }}
 
-      - name: Build and push Docker image
+      - name: Build and push Docker image (${{ matrix.channel }})
         uses: docker/build-push-action@v6
         with:
           context: dist
