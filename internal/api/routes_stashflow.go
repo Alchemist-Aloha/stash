@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -18,12 +19,16 @@ import (
 )
 
 const (
-	stashFlowEndpoint  = "/stashflow"
-	stashFlowUIDirEnv  = "STASHFLOW_UI_DIR"
-	stashFlowIndexFile = "index.html"
+	stashFlowEndpoint     = "/stashflow"
+	stashFlowUIDirEnv     = "STASHFLOW_UI_DIR"
+	stashFlowIndexFile    = "index.html"
+	stashFlowManifestFile = "manifest.json"
 )
 
-var stashFlowBaseHrefRe = regexp.MustCompile(`(?i)<base\s+href="[^"]*"\s*/?>`)
+var (
+	stashFlowBaseHrefRe     = regexp.MustCompile(`(?i)<base\s+href="[^"]*"\s*/?>`)
+	stashFlowManifestLinkRe = regexp.MustCompile(`(?i)<link\b([^>]*\brel=["']manifest["'][^>]*)>`)
+)
 
 func resolveStashFlowFS() fs.FS {
 	if customDir := strings.TrimSpace(os.Getenv(stashFlowUIDirEnv)); customDir != "" {
@@ -92,6 +97,11 @@ func newStashFlowHandler(stashFlowFS fs.FS, staticServer *statigz.Server) http.H
 			return
 		}
 
+		if cleanPath == "/"+stashFlowManifestFile {
+			serveStashFlowManifest(w, r, stashFlowFS, prefix)
+			return
+		}
+
 		relPath := strings.TrimPrefix(cleanPath, "/")
 		if info, err := fs.Stat(stashFlowFS, relPath); err == nil && !info.IsDir() {
 			w.Header().Set("Cache-Control", "no-cache")
@@ -119,11 +129,41 @@ func serveStashFlowIndex(w http.ResponseWriter, r *http.Request, stashFlowFS fs.
 
 	baseHref := fmt.Sprintf(`<base href="%s%s/">`, prefix, stashFlowEndpoint)
 	indexHTML := stashFlowBaseHrefRe.ReplaceAllString(string(data), baseHref)
+	indexHTML = stashFlowManifestLinkRe.ReplaceAllStringFunc(indexHTML, func(tag string) string {
+		if strings.Contains(strings.ToLower(tag), "crossorigin=") {
+			return tag
+		}
+		return "<link crossorigin=\"use-credentials\"" + tag[len("<link"):]
+	})
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	setStashFlowSecurityHeaders(w)
 	utils.ServeStaticContent(w, r, []byte(indexHTML))
+}
+
+func serveStashFlowManifest(w http.ResponseWriter, r *http.Request, stashFlowFS fs.FS, prefix string) {
+	data, err := fs.ReadFile(stashFlowFS, stashFlowManifestFile)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	payload := data
+	var manifest map[string]any
+	if err := json.Unmarshal(data, &manifest); err == nil {
+		scopePath := prefix + stashFlowEndpoint + "/"
+		manifest["id"] = scopePath
+		manifest["start_url"] = scopePath
+		manifest["scope"] = scopePath
+		if marshaled, err := json.Marshal(manifest); err == nil {
+			payload = marshaled
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	utils.ServeStaticContent(w, r, payload)
 }
 
 func hasHiddenSegment(cleanPath string) bool {
@@ -146,6 +186,7 @@ func setStashFlowSecurityHeaders(w http.ResponseWriter) {
 		"font-src 'self' data: blob: https://fonts.gstatic.com https://www.gstatic.com",
 		"script-src 'self' https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
 		"style-src 'self' 'unsafe-inline'",
+		"manifest-src 'self'",
 		"worker-src 'self' blob:",
 		"object-src 'none'",
 	}, "; ") + ";"

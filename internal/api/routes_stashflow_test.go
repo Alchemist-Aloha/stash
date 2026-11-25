@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,7 +36,10 @@ func newTestStashFlowRouter(stashFlowFS fstest.MapFS) http.Handler {
 func TestStashFlowRoutes(t *testing.T) {
 	mockFS := fstest.MapFS{
 		"index.html": &fstest.MapFile{
-			Data: []byte(`<!DOCTYPE html><html><head><base href="/StashFlow/"><title>StashFlow</title></head><body><script src="flutter_bootstrap.js"></script></body></html>`),
+			Data: []byte(`<!DOCTYPE html><html><head><base href="/StashFlow/"><title>StashFlow</title><link rel="manifest" href="manifest.json"></head><body><script src="flutter_bootstrap.js"></script></body></html>`),
+		},
+		"manifest.json": &fstest.MapFile{
+			Data: []byte(`{"name":"StashFlow","short_name":"StashFlow","start_url":".","display":"standalone"}`),
 		},
 		"flutter_bootstrap.js": &fstest.MapFile{
 			Data: []byte(`console.log("stashflow");`),
@@ -76,8 +80,38 @@ func TestStashFlowRoutes(t *testing.T) {
 		if !strings.Contains(body, `<base href="/stashflow/">`) {
 			t.Fatalf("expected rewritten base href, got %q", body)
 		}
+		if !strings.Contains(body, `<link crossorigin="use-credentials" rel="manifest" href="manifest.json">`) {
+			t.Fatalf("expected manifest link with crossorigin=\"use-credentials\", got %q", body)
+		}
 		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "'wasm-unsafe-eval'") {
 			t.Fatalf("expected wasm-unsafe-eval in CSP, got %q", csp)
+		}
+	})
+
+	t.Run("serves scoped manifest.json with application/manifest+json content type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/stashflow/manifest.json", nil)
+		req.Header.Set("X-Forwarded-Prefix", "/my-stash")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/manifest+json") {
+			t.Fatalf("expected application/manifest+json content type, got %q", ct)
+		}
+
+		var manifest map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &manifest); err != nil {
+			t.Fatalf("failed to parse manifest json: %v", err)
+		}
+		for _, field := range []string{"id", "start_url", "scope"} {
+			if got := manifest[field]; got != "/my-stash/stashflow/" {
+				t.Fatalf("expected manifest %s=/my-stash/stashflow/, got %v", field, got)
+			}
+		}
+		if manifest["name"] != "StashFlow" {
+			t.Fatalf("expected manifest name preserved, got %v", manifest["name"])
 		}
 	})
 
