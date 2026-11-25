@@ -31,6 +31,7 @@ import sys
 
 data = json.loads(os.environ["RELEASE_JSON"])
 tag = data.get("tag_name", "")
+release_name = data.get("name", "") or tag
 assets = data.get("assets", [])
 web_asset = None
 for asset in assets:
@@ -46,12 +47,16 @@ if not web_asset:
 print(tag)
 print(web_asset["name"])
 print(web_asset["browser_download_url"])
+print(release_name)
+print(web_asset.get("updated_at", ""))
 PY
 )"
 
 TAG_NAME="$(printf '%s\n' "$PARSED" | sed -n '1p')"
 ASSET_NAME="$(printf '%s\n' "$PARSED" | sed -n '2p')"
 ASSET_URL="$(printf '%s\n' "$PARSED" | sed -n '3p')"
+RELEASE_NAME="$(printf '%s\n' "$PARSED" | sed -n '4p')"
+ASSET_UPDATED_AT="$(printf '%s\n' "$PARSED" | sed -n '5p')"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -82,4 +87,6 @@ echo "Installed StashFlow web UI ${TAG_NAME} (${ASSET_NAME}) into ${OUT_DIR}"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "stashflow_version=${TAG_NAME}" >> "$GITHUB_OUTPUT"
   echo "stashflow_asset=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+  echo "stashflow_release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
+  echo "stashflow_updated_at=${ASSET_UPDATED_AT}" >> "$GITHUB_OUTPUT"
 fi
