@@ -1,0 +1,240 @@
+name: Build StashFlow Docker Image
+
+on:
+  push:
+    branches:
+      - stashflow
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - stashflow
+  workflow_dispatch:
+    inputs:
+      stashflow_version:
+        description: 'StashFlow release tag to bundle (e.g. v1.43.0 or latest)'
+        required: false
+        default: 'latest'
+        type: string
+      push:
+        description: 'Push built Docker image to GHCR'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: stashflow-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  COMPILER_IMAGE: ghcr.io/stashapp/compiler:14
+  REGISTRY: ghcr.io
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      stashflow_version: ${{ steps.fetch-stashflow.outputs.stashflow_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061
+        with:
+          package_json_file: ui/v2.5/package.json
+
+      - name: Ensure pnpm store path exists
+        run: |
+          PNPM_STORE_PATH="$( pnpm store path --silent )"
+          if [ ! -d "$PNPM_STORE_PATH" ]; then
+            mkdir -p "$PNPM_STORE_PATH"
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+          cache-dependency-path: ui/v2.5/pnpm-lock.yaml
+
+      - name: Install UI dependencies
+        run: make pre-ui
+
+      - name: Generate
+        run: make generate
+
+      - name: Cache official UI build
+        uses: actions/cache@v5
+        id: cache-ui
+        with:
+          path: ui/v2.5/build
+          key: ${{ runner.os }}-ui-build-${{ hashFiles('ui/v2.5/pnpm-lock.yaml', 'ui/v2.5/public/**', 'ui/v2.5/src/**', 'graphql/**/*.graphql') }}
+
+      - name: Build official UI
+        if: ${{ github.event_name != 'pull_request' || steps.cache-ui.outputs.cache-hit != 'true' }}
+        run: make ui-only
+
+      - name: Generate login locales
+        run: make generate-login-locale
+
+      - name: Fetch StashFlow Web UI
+        id: fetch-stashflow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/fetch-stashflow-web.sh "${{ inputs.stashflow_version || 'latest' }}"
+
+      - name: Run API and UI tests
+        run: go test -tags "sqlite_stat4 sqlite_math_functions" ./ui/... ./internal/api/...
+
+      - name: Upload generated artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: generated
+          retention-days: 1
+          path: |
+            internal/api/generated_exec.go
+            internal/api/generated_models.go
+            ui/v2.5/build/
+            ui/login/locales/
+            ui/stashflow/build/
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            make-target: build-cc-linux
+            artifact-path: dist/stash-linux
+          - platform: linux-arm64v8
+            make-target: build-cc-linux-arm64v8
+            artifact-path: dist/stash-linux-arm64v8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download generated artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: generated
+
+      - name: Cache Go build
+        uses: actions/cache@v5
+        with:
+          path: .go-cache
+          key: ${{ runner.os }}-stashflow-go-cache-${{ matrix.platform }}-${{ hashFiles('go.mod', '**/go.sum') }}
+
+      - name: Pull compiler image
+        run: docker pull "$COMPILER_IMAGE"
+
+      - name: Start build container
+        run: |
+          mkdir -p .go-cache
+          docker run -d --name build \
+            --mount type=bind,source="$(pwd)",target=/stash,consistency=delegated \
+            --mount type=bind,source="$(pwd)/.go-cache",target=/root/.cache/go-build,consistency=delegated \
+            --env OFFICIAL_BUILD=false \
+            --env UPDATE_REPO="${{ github.repository }}" \
+            -w /stash "$COMPILER_IMAGE" tail -f /dev/null
+
+      - name: Build (${{ matrix.platform }})
+        run: docker exec -t build /bin/bash -c "make ${{ matrix.make-target }}"
+
+      - name: Cleanup build container
+        if: always()
+        run: docker rm -f -v build || true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.platform }}
+          retention-days: 1
+          path: ${{ matrix.artifact-path }}
+
+  docker:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-*
+          path: artifacts
+
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          cp artifacts/build-*/* dist/
+          chmod +x dist/*
+          ls -lh dist/
+
+      - name: Determine push mode
+        id: push-flag
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.push }}" != "true" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.push-flag.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=stashflow-${{ needs.prepare.outputs.stashflow_version }},enable=${{ github.event_name != 'pull_request' }}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Stash with embedded StashFlow Web UI
+            io.stashflow.version=${{ needs.prepare.outputs.stashflow_version }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: dist
+          file: docker/ci/x86_64/Dockerfile
+          platforms: ${{ steps.push-flag.outputs.push == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ steps.push-flag.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
