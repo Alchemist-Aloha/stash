@@ -1,5 +1,6 @@
-# Stash
+# Stash (with StashFlow Frontend)
 
+[![Build StashFlow Docker Image](https://github.com/Alchemist-Aloha/stash/actions/workflows/stashflow-docker.yml/badge.svg?branch=stashflow)](https://github.com/Alchemist-Aloha/stash/actions/workflows/stashflow-docker.yml)
 [![Build](https://github.com/stashapp/stash/actions/workflows/build.yml/badge.svg?branch=develop&event=push)](https://github.com/stashapp/stash/actions/workflows/build.yml)
 [![Docker pulls](https://img.shields.io/docker/pulls/stashapp/stash?logo=docker)](https://hub.docker.com/r/stashapp/stash 'DockerHub')
 [![GitHub Sponsors](https://img.shields.io/github/sponsors/stashapp?logo=github)](https://github.com/sponsors/stashapp)
@@ -9,6 +10,9 @@
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/stashapp/stash?logo=github)](https://github.com/stashapp/stash/releases/latest)
 [![Codeberg Translate](https://img.shields.io/weblate/progress/stash?server=https%3A%2F%2Ftranslate.codeberg.org&logo=weblate)](https://translate.codeberg.org/engage/stash/)
 [![GitHub issues by-label](https://img.shields.io/github/issues-raw/stashapp/stash/bounty?logo=github)](https://github.com/stashapp/stash/labels/bounty)
+
+> [!note]
+> This fork of [stashapp/stash](https://github.com/stashapp/stash) bundles the [StashFlow](https://github.com/Alchemist-Aloha/StashFlow) Web UI directly inside the Stash server alongside the official web interface.
 
 <h3>Stash is a self-hosted webapp written in Go which organizes and serves your diverse content collection, catering to both your SFW and NSFW needs.</h3>
 
@@ -22,6 +26,71 @@
 You can [watch a SFW demo video](https://vimeo.com/545323354) to see it in action.
 
 For further information see [Support & Resources](#support--resources) section.
+
+## StashFlow Frontend
+
+This fork embeds the [StashFlow](https://github.com/Alchemist-Aloha/StashFlow) Flutter Web UI so you can use both interfaces from the same Stash server:
+
+- **Official Stash UI**: `http://localhost:9999/`
+- **StashFlow Web UI**: `http://localhost:9999/stashflow/` (`/stashflow` automatically redirects to `/stashflow/`)
+
+### Features
+
+- **Side-by-side frontends**: The official Stash UI and its Content Security Policy remain untouched; StashFlow is served under `/stashflow/` with its own isolated CSP headers.
+- **PWA installable**: `manifest.json` (`id`, `start_url`, `scope`) and `<base href>` are rewritten dynamically so StashFlow can be installed as a standalone Progressive Web App.
+- **Reverse-proxy subpath support**: Respects reverse-proxy path prefixes automatically when hosted under a subpath (e.g., `https://example.com/my-stash/stashflow/`).
+- **Runtime override**: Set `STASHFLOW_UI_DIR=/path/to/web/build` to serve a local/custom StashFlow web build without rebuilding the Stash binary.
+
+### Docker Images (GHCR)
+
+Multi-architecture Docker images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry as drop-in replacements for `stashapp/stash`:
+
+| Tag | Description |
+| :--- | :--- |
+| `ghcr.io/alchemist-aloha/stash:stashflow` | Latest stable StashFlow Web UI release |
+| `ghcr.io/alchemist-aloha/stash:stashflow-<version>` | Pinned to a specific StashFlow release tag (e.g. `stashflow-v1.43.0`) |
+| `ghcr.io/alchemist-aloha/stash:stashflow-nightly` | Latest StashFlow nightly Web UI (rebuilt daily at 04:00 UTC) |
+| `ghcr.io/alchemist-aloha/stash:stashflow-nightly-YYYYMMDD` | Date-stamped StashFlow nightly build |
+
+Example `docker-compose.yml` snippet (using the same volumes and environment variables as the [official Docker setup](docker/production/docker-compose.yml)):
+
+```yaml
+services:
+  stash:
+    image: ghcr.io/alchemist-aloha/stash:stashflow
+    container_name: stash
+    restart: unless-stopped
+    ports:
+      - "9999:9999"
+    environment:
+      - STASH_STASH=/data/
+      - STASH_GENERATED=/generated/
+      - STASH_METADATA=/metadata/
+      - STASH_CACHE=/cache/
+      - STASH_PORT=9999
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/root/.stash
+      - /path/to/media:/data
+      - ./metadata:/metadata
+      - ./cache:/cache
+      - ./blobs:/blobs
+      - ./generated:/generated
+```
+
+### Building with StashFlow from Source
+
+Before compiling the Stash binary, fetch the StashFlow Web UI bundle into `ui/stashflow/build`:
+
+```bash
+# Latest stable StashFlow Web UI release
+make fetch-stashflow
+
+# Or a specific tag / nightly build
+make fetch-stashflow STASHFLOW_VERSION=nightly
+```
+
+Then build Stash as usual (`make build` or `make build-release`). If `ui/stashflow/build/index.html` is not present at build time (and `STASHFLOW_UI_DIR` is not set), `/stashflow` routes are skipped cleanly.
 
 ## Installing Stash
 
