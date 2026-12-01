@@ -44,7 +44,7 @@ permissions:
   packages: write
 
 env:
-  COMPILER_IMAGE: ghcr.io/stashapp/compiler:14
+  COMPILER_IMAGE: ghcr.io/stashapp/stash-compiler:15
   REGISTRY: ghcr.io
 
 jobs:
